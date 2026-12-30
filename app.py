@@ -1,6 +1,7 @@
 """Bolta Khata, marhala 1: jumla likho, dekho, phir save karo."""
 import base64
 import datetime
+import hashlib
 import html
 import os
 import re
@@ -17,15 +18,34 @@ DB = "bolta.db"
 app = FastAPI()
 
 
+def hash_pin(pin, salt=""):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 100_000)
+    return f"pbkdf2${salt}${digest.hex()}"
+
+
 def load_pin():
-    if not os.path.exists("pin.txt"):
-        with open("pin.txt", "w") as f:
-            f.write(str(secrets.randbelow(900000) + 100000))
-    with open("pin.txt") as f:
-        return f.read().strip()
+    """pin.txt mein sirf hash rehta hai. Naya PIN likhein to woh bhi hash ho jata hai."""
+    text = ""
+    if os.path.exists("pin.txt"):
+        with open("pin.txt") as f:
+            text = f.read().strip()
+    if text.startswith("pbkdf2$"):
+        return text
+    if not text:
+        text = str(secrets.randbelow(900000) + 100000)
+        print("Aap ka naya PIN (likh lein, dobara nahi dikhega):", text)
+    with open("pin.txt", "w") as f:
+        f.write(hash_pin(text))
+    return hash_pin(text)
 
 
 PIN = load_pin()
+fails = {"count": 0, "until": 0.0}
+
+
+def pin_ok(given):
+    return secrets.compare_digest(hash_pin(given, PIN.split("$")[1]), PIN)
 
 
 @app.middleware("http")
@@ -39,18 +59,24 @@ async def login(request, call_next):
                 given = base64.b64decode(auth[6:]).decode().split(":", 1)[1]
             except (ValueError, IndexError):
                 pass
-        if not secrets.compare_digest(given.encode(), PIN.encode()):
+        if time.time() < fails["until"]:
+            return Response("Bohat ghalat koshishein. 1 minute baad try karein", 429)
+        if given and pin_ok(given):
+            fails["count"] = 0
+        else:
             if given:
-                time.sleep(1)  # andazay lagana mushkil ho
+                fails["count"] += 1
+                if fails["count"] >= 5:
+                    fails.update(count=0, until=time.time() + 60)
             return Response("PIN chahiye", 401, {"WWW-Authenticate": "Basic"})
     return await call_next(request)
 
 
-def backup(con):
-    """Aaj ki copy backups folder mein."""
+def backup(con, tag=""):
+    """Aaj ki copy. tag ho to alag file, jo baad mein overwrite nahi hoti."""
     folder = os.path.join(os.path.dirname(os.path.abspath(DB)), "backups")
     os.makedirs(folder, exist_ok=True)
-    with closing(sqlite3.connect(os.path.join(folder, f"bolta-{datetime.date.today()}.db"))) as copy:
+    with closing(sqlite3.connect(os.path.join(folder, f"bolta-{datetime.date.today()}{tag}.db"))) as copy:
         con.backup(copy)
 
 
@@ -91,6 +117,17 @@ URDU = {"کتنا": "kitna", "کتنے": "kitna", "بقایا": "baqaya", "حس�
         "نو": "nau", "دس": "das", "بیس": "bees", "تیس": "tees", "چالیس": "chalees", "پچاس": "pachas",
         "ساٹھ": "saath", "ستر": "sattar", "اسی": "assi", "نوے": "nabbe", "ڈیڑھ": "dedh",
         "ڈھائی": "dhai", "سو": "sau", "ہزار": "hazar", "لاکھ": "lakh"}
+
+
+def safety_copy(con, why):
+    backup(con, f"-{why}-{datetime.datetime.now():%H%M%S-%f}")
+
+
+def check_limit(con, name):
+    row = con.execute("SELECT max_amount FROM info WHERE name = ?", (name,)).fetchone()
+    if row and row[0] and balance(con, name) > row[0]:
+        con.execute("ROLLBACK")
+        raise HTTPException(400, f"Limit Rs {row[0]} se zyada. Pehle limit barhayein")
 
 
 def db():
@@ -207,6 +244,8 @@ def save(e: Entry):
             raise HTTPException(400, "Wapsi baqaya se zyada hai")
         con.execute("INSERT INTO entries (name, type, amount, note) VALUES (?, ?, ?, ?)",
                     (e.name, e.type, e.amount, e.note))
+        if e.type == "udhaar":
+            check_limit(con, e.name)
         con.execute("COMMIT")
         backup(con)
         return {"name": e.name, "baqaya": balance(con, e.name)}
@@ -253,7 +292,10 @@ def undo(entry_id: int):
         if con.execute("SELECT MAX(id) FROM entries").fetchone()[0] != entry_id:
             con.execute("ROLLBACK")
             raise HTTPException(409, "Yeh ab aakhri entry nahi hai")
-        con.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
+        con.execute("ROLLBACK")
+        safety_copy(con, "before-undo")
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM entries WHERE id = ? AND id = (SELECT MAX(id) FROM entries)", (entry_id,))
         con.execute("COMMIT")
     return {"ok": True}
 
@@ -303,14 +345,20 @@ class Change(BaseModel):
 def edit(entry_id: int, c: Change):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT name FROM entries WHERE id = ?", (entry_id,)).fetchone()
+        row = con.execute("SELECT name, type, amount FROM entries WHERE id = ?", (entry_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Entry nahi mili")
+        con.execute("ROLLBACK")
+        safety_copy(con, "before-edit")
+        con.execute("BEGIN IMMEDIATE")
+        before = balance(con, row[0])
         con.execute("UPDATE entries SET type = ?, amount = ?, note = ? WHERE id = ?",
                     (c.type, c.amount, c.note, entry_id))
         if balance(con, row[0]) < 0:
             con.execute("ROLLBACK")
             raise HTTPException(400, "Is tabdeeli se baqaya minus ho jayega")
+        if balance(con, row[0]) > before:
+            check_limit(con, row[0])
         con.execute("COMMIT")
         backup(con)
     return {"ok": True}
@@ -319,6 +367,7 @@ def edit(entry_id: int, c: Change):
 class Rename(BaseModel):
     old: str
     new: str = Field(min_length=1, max_length=50)
+    keep: str = Field(default="", pattern="^(|old|new)$")
 
 
 @app.post("/rename")
@@ -328,10 +377,17 @@ def rename(r: Rename):
     if not new or new == r.old:
         raise HTTPException(400, "Naya naam likhein")
     with db() as con:
-        backup(con)  # merge wapas nahi hota, pehle copy
+        for table in ("phones", "info"):
+            a = con.execute(f"SELECT * FROM {table} WHERE name = ?", (r.old,)).fetchone()
+            b = con.execute(f"SELECT * FROM {table} WHERE name = ?", (new,)).fetchone()
+            if a and b and a[1:] != b[1:] and not r.keep:
+                raise HTTPException(409, "conflict")
+        safety_copy(con, "before-rename")
         con.execute("BEGIN IMMEDIATE")
         con.execute("UPDATE entries SET name = ? WHERE name = ?", (new, r.old))
         for table in ("phones", "info"):
+            if r.keep == "old" and con.execute(f"SELECT 1 FROM {table} WHERE name = ?", (r.old,)).fetchone():
+                con.execute(f"DELETE FROM {table} WHERE name = ?", (new,))
             con.execute(f"UPDATE OR IGNORE {table} SET name = ? WHERE name = ?", (new, r.old))
             con.execute(f"DELETE FROM {table} WHERE name = ?", (r.old,))
         con.execute("COMMIT")
@@ -346,6 +402,11 @@ class Info(BaseModel):
 
 @app.post("/info")
 def save_info(i: Info):
+    if i.due:
+        try:
+            datetime.date.fromisoformat(i.due)
+        except ValueError:
+            raise HTTPException(400, "Yeh tareekh calendar mein nahi")
     with db() as con:
         con.execute("INSERT OR REPLACE INTO info VALUES (?, ?, ?)", (i.name, i.due, i.limit))
     return {"ok": True}

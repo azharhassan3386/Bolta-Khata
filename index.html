@@ -137,7 +137,17 @@ async function change(r) {
 $("ren").onclick = async () => {
   const name = prompt("Naya naam", current); if (!name || name.trim() === current) return;
   if (people.some(p => p.name === name.trim()) && !confirm(`${current} aur ${name} ke khatay mila dein?`)) return;
-  try { const r = await call("/rename", {old: current, new: name}); await load(); await show(r.name); } catch (err) { fail(err); }
+  const body = {old: current, new: name};
+  try {
+    let r;
+    try { r = await call("/rename", body); } catch (err) {
+      if (err.message !== "conflict") throw err;
+      const pick = prompt(`Dono ka number ya limit alag hai. 1 = ${current} wali rakhein, 2 = ${name} wali`);
+      if (pick !== "1" && pick !== "2") return;
+      r = await call("/rename", {...body, keep: pick === "1" ? "old" : "new"});
+    }
+    await load(); await show(r.name);
+  } catch (err) { fail(err); }
 };
 $("due").onclick = async () => {
   const p = people.find(x => x.name === current);
